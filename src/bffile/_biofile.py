@@ -7,7 +7,7 @@ import weakref
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager, suppress
 from dataclasses import dataclass
-from functools import cache
+from functools import cache, partial
 from pathlib import Path
 from threading import RLock
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast, overload
@@ -32,8 +32,10 @@ if TYPE_CHECKING:
     import java.lang
     import xarray as xr
     from loci.formats import ChannelFiller, IFormatReader, ImageReader, Memoizer
+    from loci.formats.in_ import DynamicMetadataOptions
 
     from bffile._lazy_array import LazyBioArray
+    from bffile._reader_pool import ReaderPool
     from bffile._zarr import BFOmeZarrStore
     from bffile._zarr._array_store import BFArrayStore
 
@@ -175,6 +177,17 @@ class BioFile(Sequence[Series]):
         always use ChannelFiller. If `False`, never use it. If `None`
         (default), automatically apply it when the file contains true
         indexed-color data.
+    max_readers : int, optional
+        Number of Java readers that may read one array request in parallel,
+        counting the file's own reader. Requests spanning several planes, or
+        several tiles of an image tiled in X (e.g. a whole-slide image), are
+        split between the readers. Each extra reader opens its own handle on
+        the file the first time it is needed. A request uses fewer readers if
+        their reads would not fit in the Java heap (like a serial read: in 80%
+        of the free heap), or if the file is closed (see `ensure_open`). Extra
+        readers run on threads shared by every file, which also caps how many
+        read at once. This speeds up large reads of compressed data, but can
+        slow down small reads. By default 1 (no parallel reads).
     """
 
     def __init__(
@@ -186,6 +199,7 @@ class BioFile(Sequence[Series]):
         memoize: int | bool = 0,
         options: dict[str, bool] | None = None,
         channel_filler: bool | None = None,
+        max_readers: int = 1,
     ):
         self._path = str(path)
         self._lock = RLock()
@@ -194,9 +208,13 @@ class BioFile(Sequence[Series]):
         self._memoize = memoize
         self._options = options
         self._channel_filler = channel_filler
+        if max_readers < 1:
+            raise ValueError(f"max_readers must be at least 1, got {max_readers}")
+        self._max_readers = max_readers
 
         # Reader and finalizer created in open()
         self._java_reader: Memoizer | ChannelFiller | ImageReader | None = None
+        self._reader_pool: ReaderPool | None = None
         # 2D structure: list[series][resolution]
         self._core_meta_list: list[list[CoreMetadata]] | None = None
         self._cached_ome_meta: OME | None = None
@@ -213,6 +231,7 @@ class BioFile(Sequence[Series]):
             "memoize": self._memoize,
             "options": self._options,
             "channel_filler": self._channel_filler,
+            "max_readers": self._max_readers,
             "core_meta_list": self._core_meta_list,
             "cached_ome_meta": self._cached_ome_meta,
             "cached_ome_xml": self._cached_ome_xml,
@@ -228,6 +247,7 @@ class BioFile(Sequence[Series]):
             memoize=state["memoize"],
             options=state["options"],
             channel_filler=state["channel_filler"],
+            max_readers=state.get("max_readers", 1),
         )
         self._core_meta_list = state["core_meta_list"]
         self._cached_ome_meta = state["cached_ome_meta"]
@@ -347,10 +367,12 @@ class BioFile(Sequence[Series]):
                 self._suspended = False
 
             # Full initialization (first open, or after full close)
+            # Settings that affect pixels must also go to _open_extra_reader.
             r = jimport("loci.formats.ImageReader")()
             r.setFlattenedResolutions(False)
 
-            if self._channel_filler is True:
+            uses_channel_filler = self._channel_filler is True
+            if uses_channel_filler:
                 ChannelFiller = jimport("loci.formats.ChannelFiller")
                 r = ChannelFiller(r)
 
@@ -367,10 +389,7 @@ class BioFile(Sequence[Series]):
                 r.setOriginalMetadataPopulated(True)
 
             if self._options:
-                mo = jimport("loci.formats.in.DynamicMetadataOptions")()
-                for name, value in self._options.items():
-                    mo.set(name, str(value))
-                r.setMetadataOptions(mo)
+                r.setMetadataOptions(_metadata_options(self._options))
 
             try:
                 r.setId(self._path)
@@ -384,6 +403,7 @@ class BioFile(Sequence[Series]):
                     ChannelFiller = jimport("loci.formats.ChannelFiller")
                     r = ChannelFiller(r)
                     r.setId(self._path)
+                    uses_channel_filler = True
 
                 # Skip Java metadata parsing if we already have cached metadata
                 # (e.g. restored from pickle)
@@ -395,7 +415,21 @@ class BioFile(Sequence[Series]):
                 raise
 
             self._java_reader = r
-            self._finalizer = weakref.finalize(self, _close_java_reader, r)
+            if self._max_readers > 1:
+                from bffile._reader_pool import ReaderPool
+
+                # the factory must not reference self, or self is never collected
+                factory = partial(
+                    _open_extra_reader,
+                    self._path,
+                    cast("str", self._reader_class_name),
+                    uses_channel_filler,
+                    self._options,
+                )
+                self._reader_pool = ReaderPool(factory)
+            self._finalizer = weakref.finalize(
+                self, _close_java_reader, r, self._reader_pool
+            )
         return self
 
     def ensure_open(self) -> _EnsureOpenContext:
@@ -444,6 +478,9 @@ class BioFile(Sequence[Series]):
         preserving cached Python metadata. Reopening these formats requires
         full re-initialization via ``setId()``.
 
+        Extra readers for parallel reads (see `max_readers`) are closed
+        completely, and reopened when next needed.
+
         Metadata remains accessible via `core_metadata()` and `len()`
         while the file is closed.
 
@@ -451,11 +488,14 @@ class BioFile(Sequence[Series]):
         """
         with self._lock:
             if self._java_reader is not None and not self._suspended:
+                if self._reader_pool is not None:
+                    self._reader_pool.close()  # extra readers hold file handles too
                 if self._needs_full_close():
                     if self._finalizer is not None:
                         self._finalizer()
                         self._finalizer = None
                     self._java_reader = None
+                    self._reader_pool = None
                 else:
                     self._java_reader.close(True)  # fileOnly=True
                 self._suspended = True
@@ -475,6 +515,7 @@ class BioFile(Sequence[Series]):
                 self._finalizer()
                 self._finalizer = None
             self._java_reader = None
+            self._reader_pool = None
             self._core_meta_list = None
             self._suspended = False
 
@@ -1248,11 +1289,16 @@ class BioFile(Sequence[Series]):
         tile_height = MAX_JAVA_ARRAY_SIZE // row_bytes
 
         # Constraint 2: Available heap (with 80% safety margin)
-        rt = jimport("java.lang.Runtime").getRuntime()
-        available_heap = rt.maxMemory() - (rt.totalMemory() - rt.freeMemory())
-        max_heap_rows = int(available_heap * 0.8) // row_bytes
+        max_heap_rows = self._java_heap_budget() // row_bytes
 
         return max(1, min(tile_height, max_heap_rows))
+
+    @staticmethod
+    def _java_heap_budget() -> int:
+        """Bytes a read may hold in Java arrays: 80% of the free Java heap."""
+        rt = jimport("java.lang.Runtime").getRuntime()
+        available_heap = rt.maxMemory() - (rt.totalMemory() - rt.freeMemory())
+        return int(available_heap * 0.8)
 
     def _auto_tile_size(self, series: int, resolution: int) -> tuple[int, int]:
         """Return the (Y, X) tile size used by ``tile_size="auto"``.
@@ -1376,8 +1422,45 @@ class BioFile(Sequence[Series]):
         return cls._service.createOMEXMLMetadata()
 
 
-def _close_java_reader(java_reader: IFormatReader | None) -> None:
-    """Close a Java reader if JVM is still running.
+def _metadata_options(options: Mapping[str, Any]) -> DynamicMetadataOptions:
+    """Build Bio-Formats reader options from a `{name: value}` mapping."""
+    mo = jimport("loci.formats.in.DynamicMetadataOptions")()
+    for name, value in options.items():
+        mo.set(name, str(value))
+    return mo
+
+
+def _open_extra_reader(
+    path: str,
+    reader_class: str,
+    channel_filler: bool,
+    options: dict[str, bool] | None,
+) -> IFormatReader:
+    """Open `path` again for parallel reads, with the main reader's format reader.
+
+    Applies the main reader's settings that affect pixels (see `BioFile.open()`).
+    Skipping format detection and OME metadata makes this much cheaper than
+    `BioFile.open()`: a new format reader already uses DummyMetadata.
+    """
+    r = jimport(reader_class)()
+    if channel_filler:
+        r = jimport("loci.formats.ChannelFiller")(r)
+    r.setFlattenedResolutions(False)
+    if options:
+        r.setMetadataOptions(_metadata_options(options))
+    try:
+        r.setId(path)
+    except Exception:
+        with suppress(Exception):
+            r.close()
+        raise
+    return r
+
+
+def _close_java_reader(
+    java_reader: IFormatReader | None, reader_pool: ReaderPool | None = None
+) -> None:
+    """Close a Java reader, and its extra readers, if JVM is still running.
 
     Used as weakref finalizer for last-resort cleanup. This can ONLY close
     the Java file handle - it cannot access Python instance state because
@@ -1388,6 +1471,8 @@ def _close_java_reader(java_reader: IFormatReader | None) -> None:
     # Only attempt close during normal operation (not shutdown)
     if java_reader is None or sys.is_finalizing() or not jpype.isJVMStarted():
         return  # pragma: no cover
+    if reader_pool is not None:
+        reader_pool.close()
     with suppress(Exception):
         java_reader.close()
 

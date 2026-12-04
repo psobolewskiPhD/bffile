@@ -36,6 +36,7 @@ dependencies = [
     "numpy>=2.1.0",
     "ome-types[pint,lxml]>=0.6.3",
     "scyjava>=1.12.3",
+    "jpype1>=1.8.1",
 ]
 
 [project.urls]
